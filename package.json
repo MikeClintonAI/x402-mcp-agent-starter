@@ -1,0 +1,16 @@
+{
+  "name": "x402-mcp-agent-starter",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-dependency MCP Streamable HTTP (2026-07-28) + x402 v2 USDC agent starter in TypeScript and Python, pre-wired against https://api.zeroshot.now/mcp.",
+  "scripts": {
+    "smoke": "node ts/smoke.mjs",
+    "smoke:py": "python3 python/smoke.py",
+    "smoke:all": "node ts/smoke.mjs && python3 python/smoke.py"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "license": "MIT"
+}
