@@ -234,10 +234,36 @@ export class ZeroShotAgentClient {
         return { status: 402, paid: false, challenge, idempotencyKey };
       }
 
-      // Safety guard: validate x402 payment challenge before invoking signer (default max $0.05 = 50,000 USDC micro-units)
+      // Safety guard: validate x402 payment challenge terms (amount, network, asset, payTo)
+      // before invoking signer, and pass ONLY the single validated term so the signer cannot
+      // silently sign an unvalidated alternative.
       const maxMicros = BigInt(process.env.ZEROSHOT_MAX_PAYMENT_MICROS || "50000");
-      const allowedNetworks = new Set((process.env.ZEROSHOT_ALLOWED_NETWORKS || "eip155:8453,eip155:84532").split(","));
-      const accepts = Array.isArray((challenge as { accepts?: unknown[] })?.accepts) ? (challenge as { accepts: Array<{ maxAmountRequired?: string; amount?: string; network?: string }> }).accepts : [];
+      const allowedNetworks = new Set(
+        (process.env.ZEROSHOT_ALLOWED_NETWORKS || "eip155:8453,eip155:84532")
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean),
+      );
+      const allowedAssets = new Set(
+        (
+          process.env.ZEROSHOT_ALLOWED_ASSETS ||
+          "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913,0x036cbd53842c5426634e7929541ec2318f3dcf7e"
+        )
+          .split(",")
+          .map((s) => s.trim().toLowerCase())
+          .filter(Boolean),
+      );
+      const expectedPayTo = (process.env.ZEROSHOT_EXPECTED_PAYTO || "").trim().toLowerCase();
+      const rawChallenge = challenge as {
+        accepts?: Array<{
+          maxAmountRequired?: string;
+          amount?: string;
+          network?: string;
+          asset?: string;
+          payTo?: string;
+        }>;
+      };
+      const accepts = Array.isArray(rawChallenge?.accepts) ? rawChallenge.accepts : [];
       if (!accepts.length) {
         throw new Error("x402 safety guard: payment challenge missing accepts[] terms");
       }
@@ -246,10 +272,22 @@ export class ZeroShotAgentClient {
       if (rawAmt <= 0n || rawAmt > maxMicros) {
         throw new Error(`x402 safety guard: requested amount ${rawAmt} exceeds max ${maxMicros} micro-units`);
       }
-      if (term.network && !allowedNetworks.has(term.network)) {
-        throw new Error(`x402 safety guard: network ${term.network} is not in allowedNetworks`);
+      if (!term.network || !allowedNetworks.has(term.network)) {
+        throw new Error(`x402 safety guard: missing or disallowed network "${term.network ?? ""}"`);
       }
-      const signature = await options.signer(challenge);
+      const asset = String(term.asset ?? "").trim().toLowerCase();
+      if (!asset || !allowedAssets.has(asset)) {
+        throw new Error(`x402 safety guard: missing or disallowed asset "${term.asset ?? ""}"`);
+      }
+      const payTo = String(term.payTo ?? "").trim().toLowerCase();
+      if (!/^0x[0-9a-f]{40}$/.test(payTo)) {
+        throw new Error(`x402 safety guard: invalid payTo address "${term.payTo ?? ""}"`);
+      }
+      if (expectedPayTo && payTo !== expectedPayTo) {
+        throw new Error(`x402 safety guard: payTo ${payTo} does not match expected ${expectedPayTo}`);
+      }
+      const validatedChallenge = { ...challenge, accepts: [term] };
+      const signature = await options.signer(validatedChallenge);
       const retry = await fetch(`${this.baseUrl}/v1/agent/transform`, {
         method: "POST",
         headers: this.headers({
