@@ -234,6 +234,21 @@ export class ZeroShotAgentClient {
         return { status: 402, paid: false, challenge, idempotencyKey };
       }
 
+      // Safety guard: validate x402 payment challenge before invoking signer (default max $0.05 = 50,000 USDC micro-units)
+      const maxMicros = BigInt(process.env.ZEROSHOT_MAX_PAYMENT_MICROS || "50000");
+      const allowedNetworks = new Set((process.env.ZEROSHOT_ALLOWED_NETWORKS || "eip155:8453,eip155:84532").split(","));
+      const accepts = Array.isArray((challenge as { accepts?: unknown[] })?.accepts) ? (challenge as { accepts: Array<{ maxAmountRequired?: string; amount?: string; network?: string }> }).accepts : [];
+      if (!accepts.length) {
+        throw new Error("x402 safety guard: payment challenge missing accepts[] terms");
+      }
+      const term = accepts[0];
+      const rawAmt = BigInt(term.amount ?? term.maxAmountRequired ?? "0");
+      if (rawAmt <= 0n || rawAmt > maxMicros) {
+        throw new Error(`x402 safety guard: requested amount ${rawAmt} exceeds max ${maxMicros} micro-units`);
+      }
+      if (term.network && !allowedNetworks.has(term.network)) {
+        throw new Error(`x402 safety guard: network ${term.network} is not in allowedNetworks`);
+      }
       const signature = await options.signer(challenge);
       const retry = await fetch(`${this.baseUrl}/v1/agent/transform`, {
         method: "POST",

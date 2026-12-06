@@ -6,6 +6,8 @@ Uses Python standard library only (Python 3.10+).
 
 from __future__ import annotations
 
+import os
+
 import base64
 import json
 import urllib.error
@@ -217,6 +219,19 @@ class ZeroShotAgentClient:
                         "challenge": challenge,
                         "idempotency_key": key,
                     }
+                # Safety guard: validate payment terms before signing (default max $0.05 = 50,000 USDC micro-units)
+                max_micros = int(os.environ.get("ZEROSHOT_MAX_PAYMENT_MICROS", "50000"))
+                allowed_nets = set(os.environ.get("ZEROSHOT_ALLOWED_NETWORKS", "eip155:8453,eip155:84532").split(","))
+                accepts = challenge.get("accepts") if isinstance(challenge, dict) else None
+                if not isinstance(accepts, list) or not accepts:
+                    raise ValueError("x402 safety guard: challenge missing accepts[] terms")
+                term = accepts[0]
+                raw_amt = int(term.get("amount") or term.get("maxAmountRequired") or 0)
+                if raw_amt <= 0 or raw_amt > max_micros:
+                    raise ValueError(f"x402 safety guard: requested amount {raw_amt} exceeds max {max_micros} micro-units")
+                net = term.get("network")
+                if net and net not in allowed_nets:
+                    raise ValueError(f"x402 safety guard: network {net} is not in allowed_nets")
                 signature = signer(challenge)
                 retry_req = urllib.request.Request(
                     f"{self.base_url}/v1/agent/transform",
