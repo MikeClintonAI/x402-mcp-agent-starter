@@ -220,36 +220,55 @@ class ZeroShotAgentClient:
                         "challenge": challenge,
                         "idempotency_key": key,
                     }
-                # Safety guard: validate amount, network (required), asset (USDC), and payTo
-                # before invoking signer, and pass ONLY the single validated term.
+                # Safety guard: validate EVERY present amount field (amount & maxAmountRequired),
+                # bind each allowed network strictly to its canonical USDC asset contract, validate payTo,
+                # and pass ONLY the single validated term to the signer.
                 max_micros = int(os.environ.get("ZEROSHOT_MAX_PAYMENT_MICROS", "50000"))
+                default_net_assets = {
+                    "eip155:8453": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+                    "eip155:84532": "0x036cbd53842c5426634e7929541ec2318f3dcf7e",
+                }
                 allowed_nets = {
                     n.strip()
                     for n in os.environ.get("ZEROSHOT_ALLOWED_NETWORKS", "eip155:8453,eip155:84532").split(",")
                     if n.strip()
                 }
-                allowed_assets = {
-                    a.strip().lower()
-                    for a in os.environ.get(
-                        "ZEROSHOT_ALLOWED_ASSETS",
-                        "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913,0x036cbd53842c5426634e7929541ec2318f3dcf7e",
-                    ).split(",")
-                    if a.strip()
-                }
+                custom_assets_env = os.environ.get("ZEROSHOT_ALLOWED_ASSETS", "").strip()
+                custom_allowed_assets = (
+                    {a.strip().lower() for a in custom_assets_env.split(",") if a.strip()}
+                    if custom_assets_env
+                    else None
+                )
                 expected_pay_to = os.environ.get("ZEROSHOT_EXPECTED_PAYTO", "").strip().lower()
                 accepts = challenge.get("accepts") if isinstance(challenge, dict) else None
                 if not isinstance(accepts, list) or not accepts:
                     raise ValueError("x402 safety guard: challenge missing accepts[] terms")
                 term = accepts[0]
-                raw_amt = int(term.get("amount") or term.get("maxAmountRequired") or 0)
-                if raw_amt <= 0 or raw_amt > max_micros:
-                    raise ValueError(f"x402 safety guard: requested amount {raw_amt} exceeds max {max_micros} micro-units")
+                amount_candidates = [
+                    str(v).strip()
+                    for v in (term.get("amount"), term.get("maxAmountRequired"))
+                    if v is not None and str(v).strip() != ""
+                ]
+                if not amount_candidates:
+                    raise ValueError("x402 safety guard: payment term missing amount/maxAmountRequired")
+                for cand in amount_candidates:
+                    if not re.fullmatch(r"[0-9]+", cand):
+                        raise ValueError(f"x402 safety guard: invalid non-integer amount {cand!r}")
+                    amt = int(cand)
+                    if amt <= 0 or amt > max_micros:
+                        raise ValueError(f"x402 safety guard: requested amount {amt} exceeds max {max_micros} micro-units")
                 net = term.get("network")
                 if not net or net not in allowed_nets:
                     raise ValueError(f"x402 safety guard: missing or disallowed network {net!r}")
                 asset = str(term.get("asset") or "").strip().lower()
-                if not asset or asset not in allowed_assets:
-                    raise ValueError(f"x402 safety guard: missing or disallowed asset {asset!r}")
+                expected_asset = default_net_assets.get(net)
+                asset_ok = (
+                    asset in custom_allowed_assets
+                    if custom_allowed_assets is not None
+                    else bool(expected_asset and asset == expected_asset)
+                )
+                if not asset or not asset_ok:
+                    raise ValueError(f"x402 safety guard: asset {asset!r} not allowed for network {net!r}")
                 pay_to = str(term.get("payTo") or "").strip().lower()
                 if not re.fullmatch(r"0x[0-9a-f]{40}", pay_to):
                     raise ValueError(f"x402 safety guard: invalid payTo address {pay_to!r}")

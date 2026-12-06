@@ -234,25 +234,27 @@ export class ZeroShotAgentClient {
         return { status: 402, paid: false, challenge, idempotencyKey };
       }
 
-      // Safety guard: validate x402 payment challenge terms (amount, network, asset, payTo)
-      // before invoking signer, and pass ONLY the single validated term so the signer cannot
-      // silently sign an unvalidated alternative.
+      // Safety guard: validate EVERY present amount field (amount & maxAmountRequired),
+      // bind each allowed network strictly to its canonical USDC asset contract, validate payTo,
+      // and pass ONLY the single validated term to the signer.
       const maxMicros = BigInt(process.env.ZEROSHOT_MAX_PAYMENT_MICROS || "50000");
+      const defaultNetworkAssets: Record<string, string> = {
+        "eip155:8453": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+        "eip155:84532": "0x036cbd53842c5426634e7929541ec2318f3dcf7e",
+      };
       const allowedNetworks = new Set(
         (process.env.ZEROSHOT_ALLOWED_NETWORKS || "eip155:8453,eip155:84532")
           .split(",")
           .map((s) => s.trim())
           .filter(Boolean),
       );
-      const allowedAssets = new Set(
-        (
-          process.env.ZEROSHOT_ALLOWED_ASSETS ||
-          "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913,0x036cbd53842c5426634e7929541ec2318f3dcf7e"
-        )
-          .split(",")
-          .map((s) => s.trim().toLowerCase())
-          .filter(Boolean),
-      );
+      const customAllowedAssets = process.env.ZEROSHOT_ALLOWED_ASSETS
+        ? new Set(
+            process.env.ZEROSHOT_ALLOWED_ASSETS.split(",")
+              .map((s) => s.trim().toLowerCase())
+              .filter(Boolean),
+          )
+        : null;
       const expectedPayTo = (process.env.ZEROSHOT_EXPECTED_PAYTO || "").trim().toLowerCase();
       const rawChallenge = challenge as {
         accepts?: Array<{
@@ -268,16 +270,31 @@ export class ZeroShotAgentClient {
         throw new Error("x402 safety guard: payment challenge missing accepts[] terms");
       }
       const term = accepts[0];
-      const rawAmt = BigInt(term.amount ?? term.maxAmountRequired ?? "0");
-      if (rawAmt <= 0n || rawAmt > maxMicros) {
-        throw new Error(`x402 safety guard: requested amount ${rawAmt} exceeds max ${maxMicros} micro-units`);
+      const amountCandidates = [term.amount, term.maxAmountRequired].filter(
+        (v): v is string => v !== undefined && v !== null && String(v).trim() !== "",
+      );
+      if (!amountCandidates.length) {
+        throw new Error("x402 safety guard: payment term missing amount/maxAmountRequired");
+      }
+      for (const candidate of amountCandidates) {
+        if (!/^[0-9]+$/.test(String(candidate).trim())) {
+          throw new Error(`x402 safety guard: invalid non-integer amount "${candidate}"`);
+        }
+        const amt = BigInt(String(candidate).trim());
+        if (amt <= 0n || amt > maxMicros) {
+          throw new Error(`x402 safety guard: requested amount ${amt} exceeds max ${maxMicros} micro-units`);
+        }
       }
       if (!term.network || !allowedNetworks.has(term.network)) {
         throw new Error(`x402 safety guard: missing or disallowed network "${term.network ?? ""}"`);
       }
       const asset = String(term.asset ?? "").trim().toLowerCase();
-      if (!asset || !allowedAssets.has(asset)) {
-        throw new Error(`x402 safety guard: missing or disallowed asset "${term.asset ?? ""}"`);
+      const expectedNetAsset = defaultNetworkAssets[term.network];
+      const assetAllowed = customAllowedAssets
+        ? customAllowedAssets.has(asset)
+        : Boolean(expectedNetAsset && asset === expectedNetAsset);
+      if (!asset || !assetAllowed) {
+        throw new Error(`x402 safety guard: asset "${term.asset ?? ""}" not allowed for network "${term.network}"`);
       }
       const payTo = String(term.payTo ?? "").trim().toLowerCase();
       if (!/^0x[0-9a-f]{40}$/.test(payTo)) {
